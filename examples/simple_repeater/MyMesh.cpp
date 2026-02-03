@@ -41,6 +41,10 @@
   #define TXT_ACK_DELAY 200
 #endif
 
+#ifndef RELAY_FLOOD_ECHO_DELAY_MS
+  #define RELAY_FLOOD_ECHO_DELAY_MS 300
+#endif
+
 #define FIRMWARE_VER_LEVEL       1
 
 #define REQ_TYPE_GET_STATUS         0x01 // same as _GET_STATS
@@ -54,6 +58,127 @@
 #define CLI_REPLY_DELAY_MILLIS      600
 
 #define LAZY_CONTACTS_WRITE_DELAY    5000
+
+#if COMPANION_RELAY_MODE
+bool MyMesh::parsePacketHashes(const mesh::Packet* packet, uint8_t& dest_hash, uint8_t& src_hash) const {
+  uint8_t type = packet->getPayloadType();
+  if ((type == PAYLOAD_TYPE_REQ || type == PAYLOAD_TYPE_RESPONSE || type == PAYLOAD_TYPE_TXT_MSG ||
+       type == PAYLOAD_TYPE_PATH) &&
+      packet->payload_len >= 2) {
+    dest_hash = packet->payload[0];
+    src_hash = packet->payload[1];
+    return true;
+  }
+  return false;
+}
+
+static bool isStealthPayload(uint8_t type) {
+  return type == PAYLOAD_TYPE_TXT_MSG || type == PAYLOAD_TYPE_GRP_TXT || type == PAYLOAD_TYPE_GRP_DATA;
+}
+
+bool MyMesh::isRelayCompanionHash(uint8_t hash) {
+  for (int i = 0; i < acl.getNumClients(); i++) {
+    auto c = acl.getClientByIdx(i);
+    if (c->permissions == 0) continue;
+    if ((c->permissions & PERM_ACL_RELAY_COMPANION) && c->id.isHashMatch(&hash, 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void MyMesh::relayZeroHop(const mesh::Packet* packet) {
+  if (relay_seen.hasSeen(packet)) return;
+
+  mesh::Packet* copy = obtainNewPacket();
+  if (copy == NULL) return;
+
+  copy->header = packet->header;
+  copy->payload_len = packet->payload_len;
+  memcpy(copy->payload, packet->payload, packet->payload_len);
+  copy->transport_codes[0] = packet->transport_codes[0];
+  copy->transport_codes[1] = packet->transport_codes[1];
+  copy->path_len = 0;
+  copy->_snr = packet->_snr;
+  copy->header &= ~PH_ROUTE_MASK;
+  copy->header |= packet->hasTransportCodes() ? ROUTE_TYPE_TRANSPORT_DIRECT : ROUTE_TYPE_DIRECT;
+
+  uint32_t delay = packet->isRouteDirect() ? getDirectRetransmitDelay(packet) : getRetransmitDelay(packet);
+  if (packet->isRouteFlood()) {
+    delay += RELAY_FLOOD_ECHO_DELAY_MS + getRNG()->nextInt(0, 50);
+  }
+  sendPacket(copy, 0, delay);
+}
+
+void MyMesh::relayStealthFlood(const mesh::Packet* packet) {
+  if (!packet->isRouteFlood()) return;
+  if (relay_seen.hasSeen(packet)) return;
+
+  mesh::Packet* copy = obtainNewPacket();
+  if (copy == NULL) return;
+
+  copy->header = packet->header;
+  copy->payload_len = packet->payload_len;
+  memcpy(copy->payload, packet->payload, packet->payload_len);
+  copy->transport_codes[0] = packet->transport_codes[0];
+  copy->transport_codes[1] = packet->transport_codes[1];
+  copy->path_len = packet->path_len;
+  memcpy(copy->path, packet->path, packet->path_len);
+  copy->_snr = packet->_snr;
+
+  getTables()->hasSeen(copy);
+  sendPacket(copy, packet->path_len, getRetransmitDelay(packet));
+}
+
+void MyMesh::evaluateRelayBehaviour(const mesh::Packet* packet) {
+  relay_allow_forward = false;
+  relay_dest_is_companion = false;
+  relay_src_is_companion = false;
+  relay_has_hashes = false;
+
+  uint8_t dest_hash = 0, src_hash = 0;
+  uint8_t payload_type = packet->getPayloadType();
+  if (parsePacketHashes(packet, dest_hash, src_hash)) {
+    relay_has_hashes = true;
+    relay_dest_is_companion = isRelayCompanionHash(dest_hash);
+    relay_src_is_companion = isRelayCompanionHash(src_hash);
+  } else {
+    // No sender/dest hashes (e.g., group/public flood); allow normal repeating.
+    relay_allow_forward = true;
+    return;
+  }
+
+  if (_prefs.disable_fwd) return;
+
+  if (relay_dest_is_companion) {
+    // Forward admin/control/path normally; keep message payloads stealth.
+    relay_allow_forward = !isStealthPayload(payload_type);
+  } else if (relay_src_is_companion) {
+    relay_allow_forward = true;
+  } else {
+    // Non-allowlisted traffic can still be forwarded when it is not zero-hop.
+    relay_allow_forward = true;
+  }
+}
+
+bool MyMesh::setRelayCompanion(const uint8_t* pub_key, bool enable) {
+  ClientInfo* client = acl.getClient(pub_key, PUB_KEY_SIZE);
+  if (client == NULL) {
+    mesh::Identity id(pub_key);
+    client = acl.putClient(id, PERM_ACL_GUEST);
+    self_id.calcSharedSecret(client->shared_secret, pub_key);
+  }
+  if (client == NULL) return false;
+
+  if (enable) {
+    client->permissions |= PERM_ACL_RELAY_COMPANION;
+  } else {
+    client->permissions &= ~PERM_ACL_RELAY_COMPANION;
+  }
+  dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+  return true;
+}
+#endif
 
 void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float snr) {
 #if MAX_NEIGHBOURS // check if neighbours enabled
@@ -311,6 +436,21 @@ File MyMesh::openAppend(const char *fname) {
 }
 
 bool MyMesh::allowPacketForward(const mesh::Packet *packet) {
+#if COMPANION_RELAY_MODE
+  evaluateRelayBehaviour(packet);
+  if (packet->isRouteDirect()) {
+    if (packet->path_len == 0) {
+      uint8_t dest_hash = 0, src_hash = 0;
+      if (parsePacketHashes(packet, dest_hash, src_hash)) {
+        if (!(isRelayCompanionHash(dest_hash) || isRelayCompanionHash(src_hash))) return false;
+      } else if (packet->getPayloadType() != PAYLOAD_TYPE_TRACE &&
+                 packet->getPayloadType() != PAYLOAD_TYPE_CONTROL) {
+        return false;
+      }
+    }
+  }
+  if (!relay_allow_forward) return false;
+#endif
   if (_prefs.disable_fwd) return false;
   if (packet->isRouteFlood() && packet->path_len >= _prefs.flood_max) return false;
   if (packet->isRouteFlood() && recv_pkt_region == NULL) {
@@ -339,6 +479,16 @@ void MyMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
 }
 
 void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
+#if COMPANION_RELAY_MODE
+  if (pkt->isRouteDirect()) {
+    uint8_t dest_hash = 0;
+    uint8_t src_hash = 0;
+    if (parsePacketHashes(pkt, dest_hash, src_hash) && isStealthPayload(pkt->getPayloadType()) &&
+        isRelayCompanionHash(dest_hash)) {
+      relayZeroHop(pkt);
+    }
+  }
+#endif
 #ifdef WITH_BRIDGE
   if (_prefs.bridge_pkt_src == 1) {
     bridge.sendPacket(pkt);
@@ -416,6 +566,28 @@ uint32_t MyMesh::getDirectRetransmitDelay(const mesh::Packet *packet) {
 }
 
 bool MyMesh::filterRecvFloodPacket(mesh::Packet* pkt) {
+#if COMPANION_RELAY_MODE
+  if (pkt->isRouteFlood() && pkt->path_len == 0) {
+    uint8_t dest_hash = 0;
+    uint8_t src_hash = 0;
+    if (parsePacketHashes(pkt, dest_hash, src_hash) &&
+        !(isRelayCompanionHash(dest_hash) || isRelayCompanionHash(src_hash))) {
+      return true;
+    }
+  }
+  evaluateRelayBehaviour(pkt);
+  if (!_prefs.disable_fwd) {
+    if (pkt->isRouteFlood()) {
+      relayStealthFlood(pkt);
+      pkt->markDoNotRetransmit();
+    }
+    bool stealth_payload = isStealthPayload(pkt->getPayloadType());
+    if (relay_has_hashes && stealth_payload && (relay_dest_is_companion || relay_src_is_companion) &&
+        !(relay_src_is_companion && !relay_dest_is_companion)) {
+      relayZeroHop(pkt);
+    }
+  }
+#endif
   // just try to determine region for packet (apply later in allowPacketForward())
   if (pkt->getRouteType() == ROUTE_TYPE_TRANSPORT_FLOOD) {
     recv_pkt_region = region_map.findMatch(pkt, REGION_DENY_FLOOD);
@@ -676,6 +848,12 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   set_radio_at = revert_radio_at = 0;
   _logging = false;
   region_load_active = false;
+#if COMPANION_RELAY_MODE
+  relay_allow_forward = false;
+  relay_dest_is_companion = false;
+  relay_src_is_companion = false;
+  relay_has_hashes = false;
+#endif
 
 #if MAX_NEIGHBOURS
   memset(neighbours, 0, sizeof(neighbours));
@@ -738,6 +916,12 @@ void MyMesh::begin(FILESYSTEM *fs) {
 
   updateAdvertTimer();
   updateFloodAdvertTimer();
+#if COMPANION_RELAY_MODE
+  next_local_advert = 0;
+  next_flood_advert = 0;
+  mesh::Packet *pkt = createSelfAdvert();
+  if (pkt) sendZeroHop(pkt);
+#endif
 
   board.setAdcMultiplier(_prefs.adc_multiplier);
 
@@ -979,6 +1163,43 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       Serial.printf("\n");
     }
     reply[0] = 0;
+#if COMPANION_RELAY_MODE
+  } else if (memcmp(command, "relay.companion", 15) == 0) {
+    char* args = command + 15;
+    while (*args == ' ') args++;
+    if (strncmp(args, "list", 4) == 0) {
+      int count = 0;
+      for (int i = 0; i < acl.getNumClients(); i++) {
+        auto c = acl.getClientByIdx(i);
+        if (c->permissions == 0) continue;
+        if (c->permissions & PERM_ACL_RELAY_COMPANION) {
+          count++;
+          if (sender_timestamp == 0) {
+            char hex[PUB_KEY_SIZE * 2 + 1];
+            mesh::Utils::toHex(hex, c->id.pub_key, PUB_KEY_SIZE);
+            Serial.println(hex);
+          }
+        }
+      }
+      sprintf(reply, "OK - %d companions", count);
+    } else if (strncmp(args, "add", 3) == 0 || strncmp(args, "del", 3) == 0) {
+      bool enable = (args[0] == 'a');
+      char* hex = args + 3;
+      while (*hex == ' ') hex++;
+      char* end = strchr(hex, ' ');
+      if (end) *end = 0;
+      uint8_t pubkey[PUB_KEY_SIZE];
+      if (!mesh::Utils::fromHex(pubkey, PUB_KEY_SIZE, hex)) {
+        strcpy(reply, "Err - bad pubkey");
+      } else if (setRelayCompanion(pubkey, enable)) {
+        strcpy(reply, enable ? "OK - companion added" : "OK - companion removed");
+      } else {
+        strcpy(reply, "Err - failed");
+      }
+    } else {
+      strcpy(reply, "Err - ??");
+    }
+#endif
   } else if (memcmp(command, "region", 6) == 0) {
     reply[0] = 0;
 
@@ -1073,6 +1294,7 @@ void MyMesh::loop() {
 
   mesh::Mesh::loop();
 
+#if !COMPANION_RELAY_MODE
   if (next_flood_advert && millisHasNowPassed(next_flood_advert)) {
     mesh::Packet *pkt = createSelfAdvert();
     if (pkt) sendFlood(pkt);
@@ -1085,6 +1307,7 @@ void MyMesh::loop() {
 
     updateAdvertTimer(); // schedule next local advert
   }
+#endif
 
   if (set_radio_at && millisHasNowPassed(set_radio_at)) { // apply pending (temporary) radio params
     set_radio_at = 0;                                     // clear timer

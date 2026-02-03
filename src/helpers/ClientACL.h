@@ -9,6 +9,7 @@
 #define PERM_ACL_READ_ONLY     1
 #define PERM_ACL_READ_WRITE    2
 #define PERM_ACL_ADMIN         3
+#define PERM_ACL_RELAY_COMPANION 0x80
 
 struct ClientInfo {
   mesh::Identity id;
